@@ -492,6 +492,30 @@ final class CameraLink implements Closeable {
         return CaptureRequest.SCALER_ROTATE_AND_CROP_NONE;
     }
 
+    private CaptureRequest request(int template, Surface target) throws CameraAccessException {
+        return builder(template, target).build();
+    }
+
+    private CaptureRequest.Builder builder(int template, Surface target) throws CameraAccessException {
+        CaptureRequest.Builder builder = camera.createCaptureRequest(template);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
+            builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
+        if (scanning) builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
+        region(builder, activeClient.af, CameraCharacteristics.CONTROL_MAX_REGIONS_AF, CaptureRequest.CONTROL_AF_REGIONS);
+        region(builder, activeClient.ae, CameraCharacteristics.CONTROL_MAX_REGIONS_AE, CaptureRequest.CONTROL_AE_REGIONS);
+        if (activeClient.bias != null) {
+            android.util.Range<Integer> range = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+            android.util.Rational step = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+            if (range != null && step != null && step.floatValue() > 0)
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                        activeClient.bias.compensation(step.floatValue(), range.getLower(), range.getUpper()));
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
+        builder.addTarget(target);
+        return builder;
+    }
+
     private void meter(Client client, CameraMetering update) {
         if (current != client) return;
         switch (update.kind) {
@@ -550,30 +574,6 @@ final class CameraLink implements Closeable {
                 MeteringRectangle.METERING_WEIGHT_MAX)});
     }
 
-    private CaptureRequest request(int template, Surface target) throws CameraAccessException {
-        return builder(template, target).build();
-    }
-
-    private CaptureRequest.Builder builder(int template, Surface target) throws CameraAccessException {
-        CaptureRequest.Builder builder = camera.createCaptureRequest(template);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
-            builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
-            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
-        if (scanning) builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
-        region(builder, activeClient.af, CameraCharacteristics.CONTROL_MAX_REGIONS_AF, CaptureRequest.CONTROL_AF_REGIONS);
-        region(builder, activeClient.ae, CameraCharacteristics.CONTROL_MAX_REGIONS_AE, CaptureRequest.CONTROL_AE_REGIONS);
-        if (activeClient.bias != null) {
-            android.util.Range<Integer> range = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
-            android.util.Rational step = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
-            if (range != null && step != null && step.floatValue() > 0)
-                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
-                        activeClient.bias.compensation(step.floatValue(), range.getLower(), range.getUpper()));
-        }
-        builder.addTarget(target);
-        return builder;
-    }
-
     private void startPreview(Client client, Size[] sizes, CameraCharacteristics info) {
         try {
             OutputStream out = client.socket.getOutputStream();
@@ -617,10 +617,11 @@ final class CameraLink implements Closeable {
                         client.sentPreview = new Size(reader.getWidth(), reader.getHeight());
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
                     }
+                    CaptureRequest preview = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
                     Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation
                           + (zoomRatio == null ? "" : " zoom " + zoomRatio));
-                    configured.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()), null, handler);
+                    configured.setRepeatingRequest(preview, null, handler);
                 } catch (CameraAccessException | IllegalStateException e) { lose(); }
                 catch (IOException e) { disconnect(client.socket); }
             }
