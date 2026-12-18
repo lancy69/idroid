@@ -484,20 +484,17 @@ final class CameraLink implements Closeable {
     private void setPreviewTorch(CameraCaptureSession owner, int strength) {
         if (session != owner || torchPreview == null) return;
         if (strength != torchStrength) {
-            int previous = torchStrength;
             torchStrength = strength;
             try {
                 CaptureRequest next = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
                 owner.setRepeatingRequest(next, null, handler);
             } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
                 Log.w("iDroidCamera", "Cannot change preview torch", e);
-                torchStrength = previous;
-                if (strength == 0) {
-                    // The previous repeating request may still be lighting the LED.
-                    releaseCamera();
-                    lose();
-                    return;
-                }
+                // Camera2 may have stopped the old repeating request before rejecting
+                // its replacement. Reopen with the torch off, keeping the guest socket.
+                releaseCamera();
+                lose();
+                return;
             }
         }
         TorchLink.previewApplied(torchPreview, torchStrength);
