@@ -217,8 +217,44 @@ final class TorchLinkState {
         }
     }
 
+    // CameraManager reports the LED unavailable while Camera2 owns it. Keep the
+    // session's torch separate from standalone ownership and strength.
+    interface Preview {
+        void postTorch(int strength);
+    }
+
+    private Preview preview;
+    private int previewStrength, previewMax;
+
+    void attachPreview(Preview next, int maximum) {
+        if (preview != null) preview.postTorch(0);
+        preview = next;
+        previewStrength = 0;
+        previewMax = Math.max(1, maximum);
+    }
+
+    void detachPreview(Preview owner) {
+        if (preview == owner) preview = null;
+    }
+
+    boolean requestPreview(float level) {
+        if (preview == null) return false;
+        preview.postTorch(level > 0 ? levelToStrength(level, previewMax) : 0);
+        return true;
+    }
+
+    void previewApplied(Preview owner, int applied) {
+        if (preview == owner) previewStrength = applied;
+    }
+
     byte[] encodeStatus() {
         ByteBuffer b = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+        if (preview != null) {
+            int flags = FLAG_KNOWN | FLAG_HAS_FLASH | FLAG_AVAILABLE;
+            b.putInt(STATUS_MAGIC).putInt(previewStrength > 0 ? flags | FLAG_ON : flags);
+            float level = strengthToLevel(previewStrength > 0, previewStrength, previewMax);
+            return b.putInt(previewMax).putFloat(level).array();
+        }
         int flags = 0;
         if (hardwareKnown) flags |= FLAG_KNOWN;
         if (hasFlash) flags |= FLAG_HAS_FLASH;

@@ -40,7 +40,30 @@ final class TorchLink {
     static final int FLAG_HAS_FLASH = 1 << 2;
     static final int FLAG_KNOWN = 1 << 3;
 
-    private static TorchLink instance;
+    private static volatile TorchLink instance;
+
+    static void attachPreview(TorchLinkState.Preview preview, int maximum) {
+        TorchLink t = instance;
+        if (t == null) return;
+        synchronized (t.hwLock) {
+            synchronized (t.lock) { t.state.attachPreview(preview, maximum); }
+            t.publishStatus();
+        }
+    }
+
+    static void detachPreview(TorchLinkState.Preview preview) {
+        TorchLink t = instance;
+        if (t == null) return;
+        synchronized (t.lock) { t.state.detachPreview(preview); }
+        t.publishStatus();
+    }
+
+    static void previewApplied(TorchLinkState.Preview preview, int strength) {
+        TorchLink t = instance;
+        if (t == null) return;
+        synchronized (t.lock) { t.state.previewApplied(preview, strength); }
+        t.publishStatus();
+    }
 
     private final Context app;
     private final Object lock = new Object();
@@ -251,6 +274,7 @@ final class TorchLink {
         synchronized (hwLock) {
             synchronized (lock) {
                 if (socket != s) return;
+                if (op != REQUEST_RELEASE && state.requestPreview(op == REQUEST_ON ? level : 0)) return;
             }
             if (op == REQUEST_RELEASE) {
                 turnOffIfOwnedLocked();
@@ -304,6 +328,7 @@ final class TorchLink {
     private void turnOffIfOwnedLocked() {
         final int releaseAction;
         synchronized (lock) {
+            if (state.requestPreview(0)) return;
             releaseAction = state.beginReleaseIfOwned(callbackHandler != null,
                     cm != null && cameraId != null);
         }

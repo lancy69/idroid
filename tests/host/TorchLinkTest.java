@@ -304,7 +304,31 @@ public final class TorchLinkTest {
         check(nfBuf.getFloat() == 0.0f, "flashless level");
     }
 
+    private static void previewTorch() {
+        TorchLinkState s = newFlashState(5);
+        int[] requested = {0};
+        TorchLinkState.Preview first = level -> requested[0] = level;
+        TorchLinkState.Preview second = level -> {};
+        s.attachPreview(first, 4);
+        s.onTorchModeUnavailable();
+        check((statusFlags(s) & TorchLinkState.FLAG_AVAILABLE) != 0, "preview owns flash");
+        check(s.requestPreview(.5f) && requested[0] == 2, "route ON to preview");
+        check(statusLevel(s) == 0f, "wait for submission");
+        s.previewApplied(first, 2);
+        s.onTorchModeUnavailable();
+        check(statusLevel(s) == .5f, "standalone callback cannot clear preview");
+        check(s.requestPreview(0) && requested[0] == 0, "release preview torch");
+        s.attachPreview(second, 1);
+        s.previewApplied(first, 2);
+        s.detachPreview(first);
+        check(statusLevel(s) == 0f && s.requestPreview(1), "ignore stale session");
+        s.detachPreview(second);
+        check(!s.requestPreview(1) && (statusFlags(s) & TorchLinkState.FLAG_AVAILABLE) == 0,
+                "restore manager status");
+    }
+
     public static void main(String[] args) {
+        previewTorch();
         testDelayedOffBeforeBarrierAndOnAfter();
         testDelayedOffAfterBarrierAndOnAfter();
         testRapidSuccessiveToggles();

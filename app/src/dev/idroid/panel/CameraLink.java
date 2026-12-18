@@ -93,6 +93,8 @@ final class CameraLink implements Closeable {
     private ImageReader reader;
     private ImageReader stillReader;
     private CameraCaptureSession session;
+    private int torchMax, torchStrength;
+    private TorchLinkState.Preview torchPreview;
     private Integer cameraRotation;
     /** CONTROL_ZOOM_RATIO for every request of the open camera, or null for none. */
     private Float zoomRatio;
@@ -242,6 +244,7 @@ final class CameraLink implements Closeable {
                             return;
                         }
                         camera = device;
+                        torchMax = client.front ? 0 : torchMaximum(info);
                         cameraRotation = rotation;
                         zoomRatio = zoom;
                         copyRotation = softwareRotation;
@@ -476,12 +479,52 @@ final class CameraLink implements Closeable {
         return CaptureRequest.SCALER_ROTATE_AND_CROP_NONE;
     }
 
+    // Run alongside still captures and teardown on the camera handler. An old
+    // request must never switch the LED on in a replacement session.
+    private void setPreviewTorch(CameraCaptureSession owner, int strength) {
+        if (session != owner || torchPreview == null) return;
+        if (strength != torchStrength) {
+            int previous = torchStrength;
+            torchStrength = strength;
+            try {
+                CaptureRequest next = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
+                owner.setRepeatingRequest(next, null, handler);
+            } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
+                Log.w("iDroidCamera", "Cannot change preview torch", e);
+                torchStrength = previous;
+                if (strength == 0) {
+                    // The previous repeating request may still be lighting the LED.
+                    releaseCamera();
+                    lose();
+                    return;
+                }
+            }
+        }
+        TorchLink.previewApplied(torchPreview, torchStrength);
+    }
+
+    private static int torchMaximum(CameraCharacteristics info) {
+        if (!Boolean.TRUE.equals(info.get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) return 0;
+        // Capture requests and CameraManager have different strength ranges.
+        if (Build.VERSION.SDK_INT >= 35) {
+            Integer max = info.get(CameraCharacteristics.FLASH_TORCH_STRENGTH_MAX_LEVEL);
+            if (max != null && max > 1) return max;
+        }
+        return 1;
+    }
+
     private CaptureRequest request(int template, Surface target) throws CameraAccessException {
         CaptureRequest.Builder builder = camera.createCaptureRequest(template);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
+        if (torchStrength > 0) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
+            if (Build.VERSION.SDK_INT >= 35 && torchMax > 1)
+                builder.set(CaptureRequest.FLASH_STRENGTH_LEVEL, torchStrength);
+        }
         builder.addTarget(target);
         return builder.build();
     }
@@ -534,6 +577,10 @@ final class CameraLink implements Closeable {
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation
                           + (zoomRatio == null ? "" : " zoom " + zoomRatio));
                     configured.setRepeatingRequest(preview, null, handler);
+                    if (torchMax > 0) {
+                        torchPreview = strength -> handler.post(() -> setPreviewTorch(configured, strength));
+                        TorchLink.attachPreview(torchPreview, torchMax);
+                    }
                 } catch (CameraAccessException | IllegalStateException e) { lose(); }
                 catch (IOException e) { disconnect(client.socket); }
             }
@@ -637,7 +684,7 @@ final class CameraLink implements Closeable {
                     if (!paused && !lost) disconnect(client.socket);
                 }
             }, handler);
-        } catch (CameraAccessException | IllegalStateException e) { lose(); }
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) { lose(); }
     }
 
     /** Camera handler only. The camera is gone or was not to be had: ask again shortly, and
@@ -660,6 +707,9 @@ final class CameraLink implements Closeable {
     private void releaseCamera() {
         generation++;
         activeClient = null;
+        if (torchPreview != null) TorchLink.detachPreview(torchPreview);
+        torchPreview = null;
+        torchStrength = 0;
         if (session != null) { session.close(); session = null; }
         if (camera != null) { camera.close(); camera = null; }
         if (reader != null) { reader.close(); reader = null; }
