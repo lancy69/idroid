@@ -23,6 +23,43 @@ static NSDictionary *configuration(int width, int height) {
   return config;
 }
 
+// Exercise the provider side of CameraMetering.read, including the shutter
+// that shares its byte stream. Closing the sender bounds a short read.
+static void test_metering(void) {
+  CFTypeRef stream = CFSTR("metering");
+  int pair[2];
+  assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+  pthread_mutex_init(&state.lock, NULL);
+  pthread_cond_init(&state.done, NULL);
+  state.lockInit = true;
+  state.control = pair[0] + 1;
+  state.hasStillOutput = true;
+  state.width = 1600;
+  state.height = 1200;
+  set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
+      @"PrimaryScaler": configuration(1280, 960), @"Extra": configuration(640, 480)});
+  set(stream, CFSTR("AFWindowParams"), (CFTypeRef)@{
+      @"hStart": @0.125, @"vStart": @0.625, @"width": @0.25, @"height": @0.25});
+  set(stream, CFSTR("AEWindowParams"), (CFTypeRef)@[
+      @{@"hStart": @1000, @"vStart": @150, @"width": @400, @"height": @300}]);
+  set(stream, CFSTR("AutoFocusNow"), kCFBooleanTrue);
+  set(stream, CFSTR("ExposureBias"), (CFTypeRef)@2);
+  set(stream, CFSTR("ExposureBias"), (CFTypeRef)@{@"ExposureBias": @(-2)});
+  set(stream, CFSTR("ExposureBias"), (CFTypeRef)@(NAN));
+  set(stream, CFSTR("AFWindowParams"), NULL);
+  set(stream, CFSTR("AEWindowParams"), NULL);
+  set(stream, CFSTR("ExposureBias"), NULL);
+  assert(!set(stream, CFSTR("StillImageCaptureNow"), kCFBooleanTrue));
+  stream_dispose(stream);
+
+  const uint8_t expected[] = {2, 7, 5, 0, 3, 192, 2, 1, 64, 191, 2, 2, 191, 64,
+                              2, 0, 3, 32, 3, 224, 2, 4, 2, 5, 2, 6, 1};
+  uint8_t bytes[sizeof expected + 1];
+  assert(recv(pair[1], bytes, sizeof bytes, MSG_WAITALL) == sizeof expected);
+  assert(!memcmp(bytes, expected, sizeof expected));
+  close(pair[1]);
+}
+
 static void test_dynamic_outputs(void) {
   @autoreleasepool {
     CFTypeRef stream = CFSTR("test");
@@ -147,6 +184,7 @@ static void test_zero_timestamps(void) {
 
 int main(void) {
   @autoreleasepool {
+    test_metering();
     test_dynamic_outputs();
     test_zero_timestamps();
     test_zero_timestamps();  // A fresh stream starts its own source-frame clock.
