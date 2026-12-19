@@ -35,7 +35,7 @@ app and links are structured, and where everything lives in the repository.
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
   framebuffer service that Core Animation's software renderer draws into; touch, buttons,
-  the ring/silent switch, the phone's accelerometer, gyroscope and magnetometer, and the
+  the ring/silent switch, the phone's accelerometer, gyroscope, magnetometer and light sensor, and the
   device motion and device orientation its motion coprocessor would report are HID event
   services. With GPU acceleration, Metal runs over Vulkan on the phone's GPU
   ([gpu/README.md](../gpu/README.md)). Speaker output is handled by iDroid's own driver
@@ -52,13 +52,14 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
 (`build/host/fwprep`) for computer-side scripts:
 
 1. **Firmware download / import (`SetupActivity`, `FirmwareDownload.java`).** The app
-   downloads the three IPSW members it needs (the device tree, the System volume, and the OS
-   cryptex — ~11 GB) from Apple's CDN via HTTP byte ranges, resumable and verified against
+   downloads the IPSW members it needs (the device tree, the System volume, the OS cryptex
+   and the small App cryptex — ~11 GB) from Apple's CDN via HTTP byte ranges, resumable and verified against
    the ZIP's CRCs, into `files/firmware/` (or reads them directly from a local IPSW on the
    phone).
 2. **Unpacking (`fwprep install`).** Reads the APFS images directly out of the AEA archives
    (using the key from the URL Apple embeds in them) and unpacks the System volume and OS
-   cryptex into the root directory. The AEA reader passes authenticated plaintext buffers
+   cryptex into the root directory, and the App cryptex (Safari's settings pane and its
+   daemons) where `System/Cryptexes/App` points. The AEA reader passes authenticated plaintext buffers
    directly to its cache. It recycles an evicted buffer only after the last reader has
    finished copying from it. The APFS reader keeps parsed nodes with their validated
    blocks and inflates complete zlib chunks directly into the worker's output buffer.
@@ -286,6 +287,22 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   held (from gravity, sent when it changes), from which `locationd` tells `backboardd` how
   to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
   registry has no motion services).
+- **Ambient light (`AmbientLight.java`).** The registry's `als` service (Apple's page 0xFF00,
+  usage 4, `ALSSensorType` 9) is a colour light sensor to CoreBrightness. While iOS wants its
+  samples, Android's light sensor gives the lux and, where the phone has one Android names
+  (Xiaomi's `xiaomi.sensor.front_cct_strm`, else `xiaomi.sensor.front_cct`), its colour sensor
+  the temperature; the light's xy
+  (the black body's line below 4000 K, the daylight locus above) and lux go over the panel link
+  as XYZ, and `ikernel` reports them as ambient light events in colour space 1. True Tone
+  follows them; without a colour sensor the light is taken for daylight and True Tone leaves
+  the screen as it is.
+- **Display colour (`ColorTransform.java`).** The matrix CoreBrightness gives the display
+  for Night Shift and True Tone (`IOMobileFramebufferSetMatrix`, the framebuffer client's
+  selector 55) goes to clients of the panel link that ask for it ('IDCO', then 'IDCX'), and the
+  app sets it as SurfaceFlinger's colour transform on the panel's SurfaceView, which the GPU's
+  layer inherits. Some hardware composers take a layer's colour transform without applying
+  it, so while the matrix is not neutral the layer has a 1 px rounded corner, which has
+  SurfaceFlinger compose it itself.
 - **Mac files (`IosFiles.java`).** Android's Files app and system file picker list **Mac Downloads**
   for an installed Mac. Open or save files there to work with the same files as Finder's
   **Downloads** folder, even when the Mac is off. Refresh or reopen a folder after changes
@@ -633,8 +650,9 @@ and malformed names. A standalone guest does not run the system daemons.
   port after the panel's (`127.0.0.1:27043`). The driver in iOS's audio server
   (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing an output device named
   `Speaker`, matching the firmware's built-in speaker routing) writes each mixed cycle to
-  `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams 16-bit stereo
-  48 kHz PCM to connected clients only while audio is playing. Everything above the driver
+  `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams stereo 48 kHz
+  PCM (Float32 on iPhone, signed 16-bit on iPad and Mac) to connected clients only while
+  audio is playing. Everything above the driver
   (sessions, routing, volume, mixing) is unmodified iOS.
 
 ## Repository layout
