@@ -59,7 +59,7 @@ final class CameraLink implements Closeable {
         final boolean wide;
         // Camera handler only. Each shutter byte needs its own frame on a preview-only stream.
         int pendingPreviewShots;
-        CameraMetering af, ae, bias;
+        final CameraMetering.State metering = new CameraMetering.State();
         boolean asked; // UI thread only, once per guest connection
         // The guest reads the frame sizes once, at the start of its connection: what it was
         // told, as the streams deliver them (before rotation), for every camera opened after.
@@ -501,14 +501,14 @@ final class CameraLink implements Closeable {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
         if (scanning) builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
-        region(builder, activeClient.af, CameraCharacteristics.CONTROL_MAX_REGIONS_AF, CaptureRequest.CONTROL_AF_REGIONS);
-        region(builder, activeClient.ae, CameraCharacteristics.CONTROL_MAX_REGIONS_AE, CaptureRequest.CONTROL_AE_REGIONS);
-        if (activeClient.bias != null) {
+        region(builder, activeClient.metering.af, CameraCharacteristics.CONTROL_MAX_REGIONS_AF, CaptureRequest.CONTROL_AF_REGIONS);
+        region(builder, activeClient.metering.ae, CameraCharacteristics.CONTROL_MAX_REGIONS_AE, CaptureRequest.CONTROL_AE_REGIONS);
+        if (activeClient.metering.bias != null) {
             android.util.Range<Integer> range = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
             android.util.Rational step = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
             if (range != null && step != null && step.floatValue() > 0)
                 builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
-                        activeClient.bias.compensation(step.floatValue(), range.getLower(), range.getUpper()));
+                        activeClient.metering.bias.compensation(step.floatValue(), range.getLower(), range.getUpper()));
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
@@ -518,15 +518,18 @@ final class CameraLink implements Closeable {
 
     private void meter(Client client, CameraMetering update) {
         if (current != client) return;
-        switch (update.kind) {
-            case CameraMetering.AF: client.af = update; break;
-            case CameraMetering.AE: client.ae = update; break;
-            case CameraMetering.BIAS: client.bias = update; break;
+        client.metering.update(update);
+        if (update.kind == CameraMetering.CLEAR_AF && activeClient == client) {
+            handler.removeCallbacks(resumeContinuousFocus);
+            scanning = false;
         }
-        if (activeClient != client || session == null) return;
+        if (activeClient == client && session != null) applyMetering(client);
+    }
+
+    private void applyMetering(Client client) {
         try {
             Surface target = reader.getSurface();
-            boolean trigger = update.kind == CameraMetering.TRIGGER || update.kind == CameraMetering.AF;
+            boolean trigger = client.metering.takeTrigger();
             if (trigger) {
                 int[] modes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
                 if (modes != null)
@@ -566,8 +569,11 @@ final class CameraLink implements Closeable {
         Rect area = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
         if (area == null || area.isEmpty() || count == null || count < 1) return;
         int side = Math.max(1, Math.min(area.width(), area.height()) / 8);
-        int x = area.left + area.width() * point.sensorX(streamRotation) / 255;
-        int y = area.top + area.height() * point.sensorY(streamRotation) / 255;
+        boolean swap = copyRotation == 90 || copyRotation == 270;
+        int[] xy = point.sensor(activeClient.metering, streamRotation,
+                swap ? reader.getHeight() : reader.getWidth(), swap ? reader.getWidth() : reader.getHeight(),
+                area.width(), area.height());
+        int x = area.left + xy[0], y = area.top + xy[1];
         int left = Math.max(area.left, Math.min(area.right - side, x - side / 2));
         int top = Math.max(area.top, Math.min(area.bottom - side, y - side / 2));
         builder.set(key, new MeteringRectangle[]{new MeteringRectangle(left, top, side, side,
@@ -616,6 +622,12 @@ final class CameraLink implements Closeable {
                         client.socket.getOutputStream().write(dimensions.array());
                         client.sentPreview = new Size(reader.getWidth(), reader.getHeight());
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
+                    }
+                    if (client.metering.pending) {
+                        handler.post(() -> {
+                            if (session == configured && current == client && client.metering.pending)
+                                applyMetering(client);
+                        });
                     }
                     CaptureRequest preview = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface());
                     Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +

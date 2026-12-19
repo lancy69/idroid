@@ -389,9 +389,31 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
 // Commands share the shutter socket. Keep each update in one send under state->lock.
 static void send_control(struct StreamState *state, NSString *key, id value) {
   if (!state->control) return;
-  uint8_t packet[4];
+  uint8_t packet[6];
   size_t size;
-  if ([key isEqual:@"ExposureBias"]) {
+  if ([key isEqual:@"VideoOutputConfigurations"]) {
+    // Only PrimaryScaler supplies the viewfinder. A recorder may have a different crop.
+    NSDictionary *config = [value isKindOfClass:[NSDictionary class]] ? value[@"PrimaryScaler"] : nil;
+    id pool = [config isKindOfClass:[NSDictionary class]] ? config[@"BufferPool"] : nil;
+    NSDictionary *attrs = pool && pool != [NSNull null] ?
+        (NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool) : nil;
+    unsigned w = [attrs[(NSString *)kCVPixelBufferWidthKey] unsignedIntValue];
+    unsigned h = [attrs[(NSString *)kCVPixelBufferHeightKey] unsignedIntValue];
+    packet[0] = 2;
+    packet[1] = 7;
+    packet[2] = w >> 8;
+    packet[3] = w;
+    packet[4] = h >> 8;
+    packet[5] = h;
+    size = 6;
+  } else if (!value) {
+    packet[0] = 2;
+    if ([key isEqual:@"AFWindowParams"]) packet[1] = 4;
+    else if ([key isEqual:@"AEWindowParams"]) packet[1] = 5;
+    else if ([key isEqual:@"ExposureBias"]) packet[1] = 6;
+    else return;
+    size = 2;
+  } else if ([key isEqual:@"ExposureBias"]) {
     if ([value isKindOfClass:[NSDictionary class]]) value = value[@"ExposureBias"];
     if (![value isKindOfClass:[NSNumber class]] || !isfinite([value doubleValue])) return;
     packet[0] = 3;
@@ -765,8 +787,8 @@ static int start_stream(CFTypeRef stream) {
   uint64_t session = ++state->session;
   state->hasStillOutput = hasStillOutput;
   state->control = control + 1;
-  for (NSString *key in @[@"AFWindowParams", @"AEWindowParams", @"ExposureBias"])
-    send_control(state, key, state->properties[key]);
+  for (NSString *key in @[@"VideoOutputConfigurations", @"AFWindowParams", @"AEWindowParams", @"ExposureBias"])
+    if (state->properties[key]) send_control(state, key, state->properties[key]);
   state->pumping = true;
   state->hasPumpThread = false;
   CFRetain(stream);
