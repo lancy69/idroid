@@ -8,18 +8,18 @@ Return unused message blocks and upload chunks before the slab pass so a live qu
 Upstream-Status: Pending
 Signed-off-by: Lancy <i@lancy.me>
 ---
- guest/bundle/src/RgfxCommandObjects.mm | 10 +++-
- guest/bundle/src/RgfxRegion.cpp        | 24 +++++++-
- guest/bundle/src/RgfxRegion.hpp        | 10 ++++
- guest/bundle/src/RgfxSerializer.cpp    |  6 ++
- guest/bundle/src/RgfxSerializer.hpp    |  4 ++
- guest/bundle/src/RgfxUploads.h         | 12 ++--
- guest/bundle/src/RgfxUploads.mm        | 32 +++++++++--
- guest/bundle/tests/shell_tests.mm      | 78 ++++++++++++++++++++++++++
- 8 files changed, 164 insertions(+), 12 deletions(-)
+ guest/bundle/src/RgfxCommandObjects.mm |  12 ++-
+ guest/bundle/src/RgfxRegion.cpp        |  24 ++++-
+ guest/bundle/src/RgfxRegion.hpp        |  10 ++
+ guest/bundle/src/RgfxSerializer.cpp    |   6 ++
+ guest/bundle/src/RgfxSerializer.hpp    |   4 +
+ guest/bundle/src/RgfxUploads.h         |  21 ++--
+ guest/bundle/src/RgfxUploads.mm        |  60 +++++++++--
+ guest/bundle/tests/shell_tests.mm      | 138 +++++++++++++++++++++++++
+ 8 files changed, 259 insertions(+), 16 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index acc5ba3393ce328fa9d66fbbb3c0a1ffba42ddf0..51d58d0721e6395f8c7b18d52106d766079436be 100644
+index acc5ba3393ce328fa9d66fbbb3c0a1ffba42ddf0..ef3c999f2265069d17162bb8bbe112b8c3d884c7 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
 @@ -101,6 +101,7 @@
@@ -55,6 +55,15 @@ index acc5ba3393ce328fa9d66fbbb3c0a1ffba42ddf0..51d58d0721e6395f8c7b18d52106d766
  	return _uploadPool;
  }
  
+@@ -3467,6 +3473,8 @@ - (void)rgfxDeliverCompletion:(const RgfxCbComplete *)msg
+ 	// those releases hold arm their timer once the waiters are let go (RgfxRingLaterArms).
+ 	RgfxRingLaterArms arms;
+ 	_kept.clear();
++	if (_uploads != nullptr)
++		_uploads->delivered();
+ 	[self rgfxLetResidencySetsGo];
+ 	[self rgfxRunWaiters:&_completedWaiters done:&_completedWaitersDone];
+ 	if (_done != nil && !_left.exchange(true)) {
 diff --git a/guest/bundle/src/RgfxRegion.cpp b/guest/bundle/src/RgfxRegion.cpp
 index 8a9a6cc544e22c8bbd5a0f2f7e84db08f84721e9..67cab909027d7e29ef430806c06a91fa067c8db9 100644
 --- a/guest/bundle/src/RgfxRegion.cpp
@@ -174,7 +183,7 @@ index 273e7d6fb533f54ece54431304c2ce6b79cace99..695b43ec2017c4f46fcefc55d4489e08
  	size_t heldGiveBacks() const { return m_retires.held(); }
  	size_t heldGiveBacksPeak() const { return m_retires.peak(); }
 diff --git a/guest/bundle/src/RgfxUploads.h b/guest/bundle/src/RgfxUploads.h
-index 0485d0ec7c2261e6a1899615ff9b0472b9aa903d..41867562c233c38c3f2c02bb0aeebd828aa132d3 100644
+index 0485d0ec7c2261e6a1899615ff9b0472b9aa903d..b5e54a848b91bd25209dba4b3655c9a0824c5862 100644
 --- a/guest/bundle/src/RgfxUploads.h
 +++ b/guest/bundle/src/RgfxUploads.h
 @@ -85,7 +85,7 @@ struct RgfxUploadChunk {
@@ -186,15 +195,28 @@ index 0485d0ec7c2261e6a1899615ff9b0472b9aa903d..41867562c233c38c3f2c02bb0aeebd82
  public:
  	/// A pool over `slabs` where given, else over `region`, its chunks' buffers created through
  	/// `serializer` for `device` (weak; nil in a unit test), Managed where `managed` (the
-@@ -102,6 +102,7 @@ public:
+@@ -101,7 +101,11 @@ public:
+ 	bool take(uint64_t size, RgfxUploadChunk *chunk);
  
  	/// Takes back chunks a command buffer is done with.
- 	void giveBack(std::vector<RgfxUploadChunk> &chunks);
+-	void giveBack(std::vector<RgfxUploadChunk> &chunks);
++	/// A delivery can reuse the chunks at once, but its retained references keep
++	/// their memory live until delivered(). More than one delivery can be pending.
++	void giveBack(std::vector<RgfxUploadChunk> &chunks, bool delivering = false);
++	void delivered();
 +	bool reclaim() override;
  
  	/// How many chunks the pool has made (diagnostics and tests).
  	uint64_t made() const;
-@@ -128,8 +129,8 @@ using RgfxBodyBlock = RgfxMessageBlock;
+@@ -117,6 +121,7 @@ private:
+ 	__weak id<MTLDevice> m_device;
+ 	mutable std::mutex m_lock;
+ 	std::vector<RgfxUploadChunk> m_free;
++	size_t m_delivering = 0;
+ 	uint64_t m_made = 0;
+ };
+ 
+@@ -128,8 +133,8 @@ using RgfxBodyBlock = RgfxMessageBlock;
  /// completion (the host read the message out of it before it ran the buffer), or as a buffer no
  /// completion comes for goes, and reused by a later such buffer, so the block stays
  /// the process's, and in its window, with no kext call per buffer. A block is a power of two of
@@ -205,7 +227,7 @@ index 0485d0ec7c2261e6a1899615ff9b0472b9aa903d..41867562c233c38c3f2c02bb0aeebd82
  /// (RgfxMessageBlock: write-back for a message built there a piece at a time, write-combined where
  /// the kext maps parts so for one copied whole at the commit): so of each size and kind it makes
  /// blocks only up to the most of its buffers encoded and in flight at once (the queue's
-@@ -140,13 +141,13 @@ using RgfxBodyBlock = RgfxMessageBlock;
+@@ -140,13 +145,13 @@ using RgfxBodyBlock = RgfxMessageBlock;
  /// out-of-line buffer cost what an inline one does, about 2.1 to 2.5 us a dispatch, up to 2000
  /// in flight. It gives back all it holds when it goes. Locked: commits and completions come on
  /// any thread.
@@ -221,7 +243,7 @@ index 0485d0ec7c2261e6a1899615ff9b0472b9aa903d..41867562c233c38c3f2c02bb0aeebd82
  	RgfxBodyPool(const RgfxBodyPool &) = delete;
  	RgfxBodyPool &operator=(const RgfxBodyPool &) = delete;
  
-@@ -155,6 +156,7 @@ public:
+@@ -155,6 +160,7 @@ public:
  	bool take(uint64_t size, bool writeBack, RgfxBodyBlock *block) override;
  	/// Takes back a block a command buffer is done with.
  	void giveBack(const RgfxBodyBlock &block) override;
@@ -229,23 +251,61 @@ index 0485d0ec7c2261e6a1899615ff9b0472b9aa903d..41867562c233c38c3f2c02bb0aeebd82
  	/// How many blocks the pool has made (diagnostics and tests).
  	uint64_t made() const;
  
+@@ -225,6 +231,8 @@ public:
+ 	/// Gives every chunk taken back to the pool: the host is done reading them. A cursor's run
+ 	/// taken before it is the pool's again, and the cursor's next put takes another.
+ 	void giveBack();
++	/// The command buffer has released the bindings it held through its handlers.
++	void delivered();
+ 
+ 	/// Whether a put() found no chunk: the command buffer's inline bytes are not all bound, so
+ 	/// it fails (MTLCommandBufferErrorOutOfMemory, as Metal's does when memory runs out).
+@@ -253,6 +261,7 @@ private:
+ 	void noteWritten(const RgfxUploadCursor &cursor);
+ 
+ 	std::shared_ptr<RgfxUploadPool> m_pool;
++	bool m_delivering = false; // host completion until the command buffer clears its bindings
+ 	os_unfair_lock m_lock = OS_UNFAIR_LOCK_INIT; // a run's take is a few stores: no sleeping lock
+ 	std::vector<RgfxUploadChunk> m_chunks;       // taken, until giveBack
+ 	RgfxUploadCursor m_spare;                    // the run an ended encoder handed back, if any
 diff --git a/guest/bundle/src/RgfxUploads.mm b/guest/bundle/src/RgfxUploads.mm
-index b52b46870b51e4749ac766db76f4c6cec225f7dc..b33a442d1abd46d4c1bcf1cd9678203919e958ad 100644
+index b52b46870b51e4749ac766db76f4c6cec225f7dc..73a3b6e7f60a4f77bf6481895fb5e0e23caf0d56 100644
 --- a/guest/bundle/src/RgfxUploads.mm
 +++ b/guest/bundle/src/RgfxUploads.mm
-@@ -122,6 +122,21 @@ uint64_t alignUp(uint64_t v, uint64_t a)
+@@ -112,9 +112,11 @@ uint64_t alignUp(uint64_t v, uint64_t a)
+ 	return true;
+ }
+ 
+-void RgfxUploadPool::giveBack(std::vector<RgfxUploadChunk> &chunks)
++void RgfxUploadPool::giveBack(std::vector<RgfxUploadChunk> &chunks, bool delivering)
+ {
+ 	std::lock_guard<std::mutex> hold(m_lock);
++	if (delivering)
++		++m_delivering;
+ 	for (RgfxUploadChunk &c : chunks) {
+ 		c.written = 0;
+ 		m_free.push_back(c);
+@@ -122,6 +124,29 @@ uint64_t alignUp(uint64_t v, uint64_t a)
  	chunks.clear();
  }
  
++void RgfxUploadPool::delivered()
++{
++	std::lock_guard<std::mutex> hold(m_lock);
++	--m_delivering;
++}
++
 +bool RgfxUploadPool::reclaim()
 +{
 +	// Drop the buffers outside the lock: their destruction can return slab space.
 +	std::vector<RgfxUploadChunk> idle;
 +	{
 +		std::lock_guard<std::mutex> hold(m_lock);
-+		// An in-flight command would hold the memory behind the retirement gate.
-+		// Keep the chunks usable by the next encoder instead of stranding them there.
-+		if (m_free.empty() || (m_serializer != nullptr && m_serializer->wouldDeferGiveBack()))
++		// The retirement gate can defer a destroy. Even after it opens, the queue's
++		// completed buffers can still hold these bindings through their handlers.
++		// Leave the chunks available to encoders until both holds are gone.
++		if (m_free.empty() || m_delivering != 0 ||
++		    (m_serializer != nullptr && m_serializer->wouldDeferGiveBack()))
 +			return false;
 +		idle.swap(m_free);
 +	}
@@ -255,7 +315,7 @@ index b52b46870b51e4749ac766db76f4c6cec225f7dc..b33a442d1abd46d4c1bcf1cd96782039
  uint64_t RgfxUploadPool::made() const
  {
  	std::lock_guard<std::mutex> hold(m_lock);
-@@ -134,11 +149,20 @@ uint64_t alignUp(uint64_t v, uint64_t a)
+@@ -134,11 +159,20 @@ uint64_t alignUp(uint64_t v, uint64_t a)
  
  RgfxBodyPool::~RgfxBodyPool()
  {
@@ -280,8 +340,38 @@ index b52b46870b51e4749ac766db76f4c6cec225f7dc..b33a442d1abd46d4c1bcf1cd96782039
  }
  
  bool RgfxBodyPool::take(uint64_t size, bool writeBack, RgfxBodyBlock *block)
+@@ -203,7 +237,10 @@ uint64_t alignUp(uint64_t v, uint64_t a)
+ 
+ RgfxUploadArena::~RgfxUploadArena()
+ {
+-	giveBack();
++	delivered();
++	// An uncommitted buffer has no completion to deliver.
++	if (m_pool != nullptr && !m_chunks.empty())
++		m_pool->giveBack(m_chunks);
+ }
+ 
+ bool RgfxUploadArena::refill(RgfxUploadCursor &cursor, const void *bytes, uint64_t length,
+@@ -311,7 +348,16 @@ uint64_t alignUp(uint64_t v, uint64_t a)
+ 	m_generation.fetch_add(1, std::memory_order_relaxed);
+ 	os_unfair_lock_unlock(&m_lock);
+ 	if (m_pool != nullptr && !chunks.empty()) {
+-		m_pool->giveBack(chunks);
++		m_delivering = true;
++		m_pool->giveBack(chunks, true);
++	}
++}
++
++void RgfxUploadArena::delivered()
++{
++	if (m_delivering) {
++		m_delivering = false;
++		m_pool->delivered();
+ 	}
+ }
+ 
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index 057ec8104a459e54faaf8b1325b58ac3a0f5fa95..3d32f4d5fb33f3b0482cdb93db3e5a6efe04269d 100644
+index 057ec8104a459e54faaf8b1325b58ac3a0f5fa95..8cbd5b0fde3005859ba8fce6782e258b65574935 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
 @@ -119,6 +119,8 @@
@@ -293,7 +383,7 @@ index 057ec8104a459e54faaf8b1325b58ac3a0f5fa95..3d32f4d5fb33f3b0482cdb93db3e5a6e
  @end
  
  @interface TestHandle : RgfxResource <MTLBuffer, MTLTexture, MTLRenderPipelineState,
-@@ -17042,6 +17044,81 @@ static void release(void *c, uint64_t offset)
+@@ -17042,6 +17044,140 @@ static void release(void *c, uint64_t offset)
  	}
  };
  
@@ -372,14 +462,74 @@ index 057ec8104a459e54faaf8b1325b58ac3a0f5fa95..3d32f4d5fb33f3b0482cdb93db3e5a6e
 +	CHECK(!region.allocate(blocks.end).ok); // the queue's caches are gone
 +}
 +
++// The host returns an upload before the command buffer lets its retained bindings go.
++// A completion handler can need that very chunk again while the region is full.
++void test_upload_reuse_during_completion()
++{
++	constexpr uint64_t size = RgfxUploadArena::kUploadChunkSize;
++	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + size);
++	RgfxRegion region(mem.data(), mem.size());
++	bool used = false;
++	region.setBlockSource(
++	    [](void *c, uint64_t bytes, uint64_t align, uint64_t *offset) {
++		    bool &busy = *static_cast<bool *>(c);
++		    if (busy || bytes > size)
++			    return false;
++		    *offset = RGFX_ALLOCATIONS_OFFSET;
++		    busy = true;
++		    return true;
++	    },
++	    [](void *c, uint64_t) { *static_cast<bool *>(c) = false; }, &used);
++	@autoreleasepool {
++		QueueFixture f;
++		f.queue.region = &region;
++		auto uploads = [f.queue rgfxUploadPool];
++		auto encode = [&](uint32_t value) {
++			id<MTLCommandBuffer> cb = [f.queue commandBuffer];
++			MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++			pass.renderTargetWidth = pass.renderTargetHeight = 4;
++			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
++			[enc setVertexBytes:&value length:sizeof(value) atIndex:0];
++			[enc endEncoding];
++			return cb;
++		};
++		auto finish = [&](id<MTLCommandBuffer> cb) {
++			[cb commit];
++			auto done = cbComplete(f.nextSeqno(), ((RgfxResource *)cb).rgfxObjId);
++			CHECK(f.completion.postFromHost(&done, sizeof(done)));
++			[cb waitUntilCompleted];
++			CHECK(cb.status == MTLCommandBufferStatusCompleted);
++		};
++		id<MTLCommandBuffer> first = encode(1);
++		CHECK(used && uploads->made() == 1);
++		__block id<MTLCommandBuffer> next = nil;
++		RgfxRegion *r = &region;
++		RgfxSerializer *ser = &f.ser;
++		[first addCompletedHandler:^(id<MTLCommandBuffer>) {
++			CHECK(!ser->wouldDeferGiveBack()); // only the retained binding is keeping the chunk alive
++			CHECK(!r->allocate(size).ok);
++			next = encode(2);
++		}];
++		finish(first);
++		CHECK(next != nil);
++		finish(next);
++		CHECK(uploads->made() == 1);
++		auto reclaimed = region.allocate(size);
++		CHECK(reclaimed.ok);
++		region.release(reclaimed.offset);
++	}
++	CHECK(!used);
++}
++
  // A queue's pool of blocks for out-of-line command buffers keeps every block given back: a
  // second stream as deep as the first makes none and gives none back to the region, a take reuses
  // the smallest free block that holds its message, and the pool gives back all it holds as it goes.
-@@ -28588,6 +28665,7 @@ int main(int argc, char **argv)
+@@ -28588,6 +28724,8 @@ int main(int argc, char **argv)
  		test_completion_thread_stops();
  		test_uncompleted_buffer_releases();
  		test_command_buffer_out_of_line();
 +		test_region_reclaims_idle_queue_blocks();
++		test_upload_reuse_during_completion();
  		test_body_pool_keeps_every_block();
  		test_body_pool_keeps_two_kinds();
  		test_completion_expected_before_publish();
