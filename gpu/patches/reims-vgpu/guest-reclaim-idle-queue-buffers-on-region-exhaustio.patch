@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Thu, 24 Dec 2026 12:56:24 +0000
+Subject: [PATCH] guest: reclaim idle queue buffers on region exhaustion
+
+Return unused message blocks and upload chunks before the slab pass so a live queue cannot keep a whole empty slab out of the retry. Keep busy blocks and normal reuse intact.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ guest/bundle/src/RgfxCommandObjects.mm | 10 ++++-
+ guest/bundle/src/RgfxRegion.cpp        | 24 ++++++++++-
+ guest/bundle/src/RgfxRegion.hpp        | 10 +++++
+ guest/bundle/src/RgfxUploads.h         | 12 +++---
+ guest/bundle/src/RgfxUploads.mm        | 28 +++++++++++--
+ guest/bundle/tests/shell_tests.mm      | 58 ++++++++++++++++++++++++++
+ 6 files changed, 130 insertions(+), 12 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index acc5ba3393ce328fa9d66fbbb3c0a1ffba42ddf0..51d58d0721e6395f8c7b18d52106d766079436be 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -101,6 +101,7 @@
+ #include "RgfxReplyReader.hpp"
+ #include "RgfxRingWriter.hpp"
+ #include "RgfxSerializer.hpp"
++#include "RgfxSlabs.hpp"
+ #include "RgfxSubmittedWaits.hpp"
+ #include "RgfxTextureUploads.hpp"
+ #include "reims_graphics_wire.h"
+@@ -1221,8 +1222,10 @@ - (void)rgfxTakeSlot
+ {
+ 	RgfxRegion *region = self.region;
+ 	std::lock_guard<std::mutex> hold(_stateLock);
+-	if (_bodyPool == nullptr && region != nullptr)
++	if (_bodyPool == nullptr && region != nullptr) {
+ 		_bodyPool = std::make_shared<RgfxBodyPool>(region);
++		region->addQueueCache(_bodyPool);
++	}
+ 	return _bodyPool;
+ }
+ 
+@@ -1235,8 +1238,11 @@ - (void)rgfxTakeSlot
+ 	RgfxSlabs *slabs = self.slabs;
+ 	const bool managed = self.uploadsManaged;
+ 	std::lock_guard<std::mutex> hold(_stateLock);
+-	if (_uploadPool == nullptr)
++	if (_uploadPool == nullptr) {
+ 		_uploadPool = std::make_shared<RgfxUploadPool>(region, serializer, device, slabs, managed);
++		if (region != nullptr && (slabs == nullptr || slabs->inRegion()))
++			region->addQueueCache(_uploadPool);
++	}
+ 	return _uploadPool;
+ }
+ 
+diff --git a/guest/bundle/src/RgfxRegion.cpp b/guest/bundle/src/RgfxRegion.cpp
+index 8a9a6cc544e22c8bbd5a0f2f7e84db08f84721e9..67cab909027d7e29ef430806c06a91fa067c8db9 100644
+--- a/guest/bundle/src/RgfxRegion.cpp
++++ b/guest/bundle/src/RgfxRegion.cpp
+@@ -10,6 +10,7 @@
+ #include <os/log.h>
+ #include <time.h>
+ 
++#include <algorithm>
+ #include <cstring>
+ 
+ #include "RgfxFilePages.hpp"
+@@ -64,9 +65,30 @@ void RgfxRegion::setReclaim(ReclaimFn reclaim, void *context)
+ 	m_reclaimContext = context;
+ }
+ 
++void RgfxRegion::addQueueCache(const std::shared_ptr<QueueCache> &cache)
++{
++	std::lock_guard<std::mutex> guard(m_lock);
++	auto &all = m_queueCaches;
++	all.erase(std::remove_if(all.begin(), all.end(), [](const auto &c) { return c.expired(); }),
++	          all.end());
++	all.push_back(cache);
++}
++
+ bool RgfxRegion::reclaimed()
+ {
+-	return m_reclaim != nullptr && m_reclaim(m_reclaimContext);
++	// Hold neither the region nor a queue lock through a release. A queue may
++	// have gone away while its command buffers still hold the pool.
++	std::vector<std::weak_ptr<QueueCache>> caches;
++	{
++		std::lock_guard<std::mutex> guard(m_lock);
++		caches = m_queueCaches;
++	}
++	bool freed = false;
++	for (auto &weak : caches) {
++		if (auto cache = weak.lock())
++			freed |= cache->reclaim();
++	}
++	return (m_reclaim != nullptr && m_reclaim(m_reclaimContext)) || freed;
+ }
+ 
+ void RgfxRegion::setSurfaceSource(SurfaceAcquireFn acquire, ReleaseFn release, void *context)
+diff --git a/guest/bundle/src/RgfxRegion.hpp b/guest/bundle/src/RgfxRegion.hpp
+index b529cbb6466127cab764748d0b200463e6ed7905..d8d79a1f2ad4568e2ef78db6839a32f6de02609a 100644
+--- a/guest/bundle/src/RgfxRegion.hpp
++++ b/guest/bundle/src/RgfxRegion.hpp
+@@ -50,6 +50,7 @@
+ 
+ #include <cstdint>
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <tuple>
+ #include <vector>
+@@ -154,6 +155,14 @@ public:
+ 	typedef bool (*ReclaimFn)(void *context);
+ 	void setReclaim(ReclaimFn reclaim, void *context);
+ 
++	/// Queue caches give back idle blocks on the same refusal, before the slab pass:
++	/// an upload chunk can be the last buffer keeping a slab in use.
++	struct QueueCache {
++		virtual bool reclaim() = 0;
++		virtual ~QueueCache() = default;
++	};
++	void addQueueCache(const std::shared_ptr<QueueCache> &cache);
++
+ 	/// The shared block of an IOSurface plane (acquireSurface): the block, its serial (unique to
+ 	/// the block's allocation) and whether this ask made it, so its bytes are not yet the
+ 	/// plane's. A block in place may be `cached` (acquireSurfacePages).
+@@ -408,6 +417,7 @@ private:
+ 	void *m_sourceContext = nullptr;
+ 	ReclaimFn m_reclaim = nullptr; // the process's blocks kept for reuse, where set (the slabs)
+ 	void *m_reclaimContext = nullptr;
++	std::vector<std::weak_ptr<QueueCache>> m_queueCaches;
+ 	SurfaceAcquireFn m_surfaceAcquire = nullptr; // the surface source, where set (the kext)
+ 	ReleaseFn m_surfaceRelease = nullptr;
+ 	void *m_surfaceContext = nullptr;
+diff --git a/guest/bundle/src/RgfxUploads.h b/guest/bundle/src/RgfxUploads.h
+index 0485d0ec7c2261e6a1899615ff9b0472b9aa903d..41867562c233c38c3f2c02bb0aeebd828aa132d3 100644
+--- a/guest/bundle/src/RgfxUploads.h
++++ b/guest/bundle/src/RgfxUploads.h
+@@ -85,7 +85,7 @@ struct RgfxUploadChunk {
+ 	uint64_t written = 0;
+ };
+ 
+-class RgfxUploadPool {
++class RgfxUploadPool : public RgfxRegion::QueueCache {
+ public:
+ 	/// A pool over `slabs` where given, else over `region`, its chunks' buffers created through
+ 	/// `serializer` for `device` (weak; nil in a unit test), Managed where `managed` (the
+@@ -102,6 +102,7 @@ public:
+ 
+ 	/// Takes back chunks a command buffer is done with.
+ 	void giveBack(std::vector<RgfxUploadChunk> &chunks);
++	bool reclaim() override;
+ 
+ 	/// How many chunks the pool has made (diagnostics and tests).
+ 	uint64_t made() const;
+@@ -128,8 +129,8 @@ using RgfxBodyBlock = RgfxMessageBlock;
+ /// completion (the host read the message out of it before it ran the buffer), or as a buffer no
+ /// completion comes for goes, and reused by a later such buffer, so the block stays
+ /// the process's, and in its window, with no kext call per buffer. A block is a power of two of
+-/// at least kGranule bytes. The pool keeps every block given back, as the upload pool keeps its
+-/// chunks, and a take reuses the smallest free one of its kind that holds the message
++/// at least kGranule bytes. Both pools keep what comes back until the region runs out of room.
++/// A take reuses the smallest free block of its kind that holds the message
+ /// (RgfxMessageBlock: write-back for a message built there a piece at a time, write-combined where
+ /// the kext maps parts so for one copied whole at the commit): so of each size and kind it makes
+ /// blocks only up to the most of its buffers encoded and in flight at once (the queue's
+@@ -140,13 +141,13 @@ using RgfxBodyBlock = RgfxMessageBlock;
+ /// out-of-line buffer cost what an inline one does, about 2.1 to 2.5 us a dispatch, up to 2000
+ /// in flight. It gives back all it holds when it goes. Locked: commits and completions come on
+ /// any thread.
+-class RgfxBodyPool final : public RgfxMessageBlocks {
++class RgfxBodyPool final : public RgfxMessageBlocks, public RgfxRegion::QueueCache {
+ public:
+ 	static constexpr uint64_t kGranule = 64 * 1024;
+ 
+ 	/// A pool over `region` (borrowed; it outlives the pool, as the upload pool's does).
+ 	explicit RgfxBodyPool(RgfxRegion *region);
+-	~RgfxBodyPool();
++	~RgfxBodyPool() override;
+ 	RgfxBodyPool(const RgfxBodyPool &) = delete;
+ 	RgfxBodyPool &operator=(const RgfxBodyPool &) = delete;
+ 
+@@ -155,6 +156,7 @@ public:
+ 	bool take(uint64_t size, bool writeBack, RgfxBodyBlock *block) override;
+ 	/// Takes back a block a command buffer is done with.
+ 	void giveBack(const RgfxBodyBlock &block) override;
++	bool reclaim() override;
+ 	/// How many blocks the pool has made (diagnostics and tests).
+ 	uint64_t made() const;
+ 
+diff --git a/guest/bundle/src/RgfxUploads.mm b/guest/bundle/src/RgfxUploads.mm
+index b52b46870b51e4749ac766db76f4c6cec225f7dc..01f5e2991c4b6d55201461575603438b8360201d 100644
+--- a/guest/bundle/src/RgfxUploads.mm
++++ b/guest/bundle/src/RgfxUploads.mm
+@@ -122,6 +122,17 @@ uint64_t alignUp(uint64_t v, uint64_t a)
+ 	chunks.clear();
+ }
+ 
++bool RgfxUploadPool::reclaim()
++{
++	// Drop the buffers outside the lock: their destruction can return slab space.
++	std::vector<RgfxUploadChunk> idle;
++	{
++		std::lock_guard<std::mutex> hold(m_lock);
++		idle.swap(m_free);
++	}
++	return !idle.empty();
++}
++
+ uint64_t RgfxUploadPool::made() const
+ {
+ 	std::lock_guard<std::mutex> hold(m_lock);
+@@ -134,11 +145,20 @@ uint64_t alignUp(uint64_t v, uint64_t a)
+ 
+ RgfxBodyPool::~RgfxBodyPool()
+ {
+-	if (m_region != nullptr) {
+-		for (const RgfxBodyBlock &b : m_free) {
+-			m_region->release(b.offset);
+-		}
++	if (m_region != nullptr)
++		reclaim();
++}
++
++bool RgfxBodyPool::reclaim()
++{
++	std::vector<RgfxBodyBlock> idle;
++	{
++		std::lock_guard<std::mutex> hold(m_lock);
++		idle.swap(m_free);
+ 	}
++	for (const RgfxBodyBlock &b : idle)
++		m_region->release(b.offset);
++	return !idle.empty();
+ }
+ 
+ bool RgfxBodyPool::take(uint64_t size, bool writeBack, RgfxBodyBlock *block)
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 057ec8104a459e54faaf8b1325b58ac3a0f5fa95..c479b98053527ab5af7641ba13153ab46ddf0bac 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -119,6 +119,8 @@
+ // The queue's buffers for its command buffers' messages (RgfxCommandObjects.mm).
+ @interface RgfxCommandQueue (TestMessageStores)
+ - (std::shared_ptr<RgfxMessageStores>)rgfxMessageStores;
++- (std::shared_ptr<RgfxBodyPool>)rgfxBodyPool;
++- (std::shared_ptr<RgfxUploadPool>)rgfxUploadPool;
+ @end
+ 
+ @interface TestHandle : RgfxResource <MTLBuffer, MTLTexture, MTLRenderPipelineState,
+@@ -17042,6 +17044,61 @@ static void release(void *c, uint64_t offset)
+ 	}
+ };
+ 
++// One live body and two idle 2 MiB blocks fill this region. A 4 MiB request needs
++// both idle blocks back, including the upload chunk before its slab can be freed.
++void test_region_reclaims_idle_queue_blocks()
++{
++	constexpr uint64_t unit = RgfxBodyPool::kGranule, half = 2 << 20;
++	struct Blocks {
++		std::map<uint64_t, uint64_t> live;
++		uint64_t end;
++	} blocks = {{}, RGFX_ALLOCATIONS_OFFSET + unit + 2 * half};
++	std::vector<uint8_t> mem(blocks.end);
++	RgfxRegion region(mem.data(), mem.size());
++	region.setBlockSource(
++	    [](void *c, uint64_t size, uint64_t align, uint64_t *offset) {
++		    auto &b = *static_cast<Blocks *>(c);
++		    const uint64_t next = b.live.empty() ? RGFX_ALLOCATIONS_OFFSET : b.live.rbegin()->second;
++		    *offset = (next + align - 1) & ~(align - 1);
++		    if (*offset + size > b.end)
++			    return false;
++		    b.live[*offset] = *offset + size;
++		    return true;
++	    },
++	    [](void *c, uint64_t offset) { CHECK(static_cast<Blocks *>(c)->live.erase(offset) == 1); },
++	    &blocks);
++	QueueFixture f;
++	RgfxRegionSlabSource source(region, f.ser);
++	RgfxSlabs slabs(source);
++	region.setReclaim([](void *c) { return static_cast<RgfxSlabs *>(c)->reclaim(); }, &slabs);
++	@autoreleasepool {
++		f.queue.region = &region;
++		f.queue.slabs = &slabs;
++		auto bodies = [f.queue rgfxBodyPool];
++		auto uploads = [f.queue rgfxUploadPool];
++		RgfxBodyBlock live = {}, idle = {};
++		CHECK(bodies->take(unit, true, &live));
++		CHECK(bodies->take(half, true, &idle));
++		@autoreleasepool {
++			std::vector<RgfxUploadChunk> chunks(1);
++			CHECK(uploads->take(half, &chunks[0]));
++			CHECK(!region.allocate(unit).ok); // both pools' blocks are in use
++			bodies->giveBack(idle);
++			uploads->giveBack(chunks);
++		}
++		CHECK(blocks.live.size() == 3);
++		auto big = region.allocate(2 * half);
++		CHECK(big.ok && big.offset == idle.offset);
++		CHECK(blocks.live.size() == 2 && blocks.live.count(live.offset) == 1);
++		CHECK(!region.allocate(unit).ok);
++		region.release(big.offset);
++		bodies->giveBack(live);
++		f.queue = nil;
++	}
++	CHECK(blocks.live.empty());
++	CHECK(!region.allocate(blocks.end).ok); // the queue's caches are gone
++}
++
+ // A queue's pool of blocks for out-of-line command buffers keeps every block given back: a
+ // second stream as deep as the first makes none and gives none back to the region, a take reuses
+ // the smallest free block that holds its message, and the pool gives back all it holds as it goes.
+@@ -28588,6 +28645,7 @@ int main(int argc, char **argv)
+ 		test_completion_thread_stops();
+ 		test_uncompleted_buffer_releases();
+ 		test_command_buffer_out_of_line();
++		test_region_reclaims_idle_queue_blocks();
+ 		test_body_pool_keeps_every_block();
+ 		test_body_pool_keeps_two_kinds();
+ 		test_completion_expected_before_publish();
