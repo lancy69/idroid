@@ -829,6 +829,20 @@ public class MainActivity extends Activity {
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIN_SCREEN, false);
     }
 
+    // Resume and window focus can arrive in either order. The second one
+    // requests pinning once, even if Android later returns from the lock screen.
+    private void maybePinScreen() {
+        if (!resumed || !hasWindowFocus() || pinAttemptedThisVisit || isFinishing()
+                || isInPictureInPictureMode() || !wantsScreenPin()) return;
+        pinAttemptedThisVisit = true;
+        if (isScreenPinned()) return;
+        try {
+            startLockTask();
+        } catch (IllegalStateException | SecurityException e) {
+            android.util.Log.w("iDroid", "auto startLockTask unavailable", e);
+        }
+    }
+
     /** Whether Android Screen Pinning (Lock Task Mode) is currently active for this task. */
     boolean isScreenPinned() {
         android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
@@ -1341,6 +1355,7 @@ public class MainActivity extends Activity {
         if (panel != null) panel.refreshGestureExclusion();
         syncPerformanceOverlay(isInPictureInPictureMode());
         registerLockReceiver();
+        maybePinScreen();
         if (lockEntryPending) {
             lockEntryPending = false;
             if (lockScreen() && !isInPictureInPictureMode()) {
@@ -1404,15 +1419,7 @@ public class MainActivity extends Activity {
                 quickActions.show();
             } else floatWatchIfReady();
             applyImmersiveMode();
-            if (resumed && wantsScreenPin() && !pinAttemptedThisVisit && !isInPictureInPictureMode()) {
-                pinAttemptedThisVisit = true;
-                if (isScreenPinned()) return;
-                try {
-                    startLockTask();
-                } catch (IllegalStateException | SecurityException e) {
-                    android.util.Log.w("iDroid", "auto startLockTask unavailable", e);
-                }
-            }
+            maybePinScreen();
         } else {
             returnKey.cancel();
             volumeKeys.cancel();
