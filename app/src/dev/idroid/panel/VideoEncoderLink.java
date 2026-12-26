@@ -329,8 +329,11 @@ final class VideoEncoderLink {
         int index = codec.dequeueInputBuffer(500000);
         if (index < 0) throw new IOException("Input stalled");
         if (flexible) {
-            // Flexible YUV may be planar, NV12 or NV21. MediaCodec owns the image until
-            // queueInputBuffer and reports the actual layout separately for each plane.
+            // getInputImage invalidates this buffer view. Save the full writable range
+            // first, including any padding between the luma and chroma planes.
+            ByteBuffer input = codec.getInputBuffer(index);
+            int size = AvcProtocol.flexibleInputSize(input, pixels.length);
+            int offset = input.position();
             Image image = codec.getInputImage(index);
             if (image == null) throw new IOException("Missing flexible YUV input image");
             Image.Plane[] planes = image.getPlanes();
@@ -340,7 +343,7 @@ final class VideoEncoderLink {
                 AvcProtocol.copyPlane(pixels, width, height, i, plane.getBuffer(),
                         plane.getRowStride(), plane.getPixelStride());
             }
-            codec.queueInputBuffer(index, 0, pixels.length, pts, 0);
+            codec.queueInputBuffer(index, offset, size, pts, 0);
             return;
         }
         ByteBuffer buffer = codec.getInputBuffer(index);

@@ -441,6 +441,17 @@ public final class AvcProtocolTest {
 
     private static void flexibleInput() throws IOException {
         byte[] src = {1,2,3,4, 5,6,7,8, 9,10,11,12, 13,14,15,16, 17,18,19,20, 21,22,23,24};
+        // Four visible rows in a six-row luma allocation. Chroma ends beyond
+        // the packed 24 bytes, and the codec exposes only part of the buffer.
+        ByteBuffer input = ByteBuffer.allocate(40);
+        input.position(2).limit(34);
+        int offset = input.position();
+        int size = AvcProtocol.flexibleInputSize(input, src.length);
+        ByteBuffer v = input.duplicate();
+        v.position(offset + 6 * 4 + 1);
+        AvcProtocol.copyPlane(src, 4, 4, 2, v, 4, 2);
+        if (size != 32 || input.get(offset + size - 1) != 24)
+            throw new AssertionError("queued range misses last padded chroma sample");
         ByteBuffer y = ByteBuffer.allocate(22);
         AvcProtocol.copyPlane(src, 4, 4, 0, y, 6, 1);
         if (y.get(4) != 0 || y.get(6) != 5 || y.get(21) != 16) throw new AssertionError("Y padding");

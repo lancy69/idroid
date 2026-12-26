@@ -17,6 +17,12 @@ final class AvcProtocol {
         return 0x80 | (avc ? AVC : 0) | (hevcMain && hevcMain10P010 ? HEVC : 0);
     }
 
+    static int flexibleInputSize(ByteBuffer input, int packedSize) throws IOException {
+        if (input == null || input.remaining() < packedSize)
+            throw new IOException("Missing or short flexible YUV input buffer");
+        return input.remaining();
+    }
+
     // NV12 has one full-resolution Y plane followed by interleaved U,V pairs.
     static void copyPlane(byte[] nv12, int width, int height, int plane, ByteBuffer dst,
                           int rowStride, int pixelStride) throws IOException {
