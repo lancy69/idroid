@@ -944,7 +944,8 @@ final class Gpu {
                         defaultDisplayShortSide(c), DeviceTier.isMidLowCpu())
                 : capsAutoRefreshTo60(device, a, Setup.totalMemory(c), 0, false);
         float allowed = device == Device.VISION ? 60 : allowedRate(c, device, cap60);
-        int limit = device == Device.VISION ? 60 : RefreshMode.current(c).hz;
+        boolean externalTv = device == Device.TV && ExternalDisplay.pickDisplay(c) != null;
+        int limit = device == Device.VISION ? 60 : RefreshMode.current(c, device, externalTv).hz;
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
@@ -974,11 +975,24 @@ final class Gpu {
             this.hz = hz;
         }
 
-        static RefreshMode current(Context c) {
-            String saved = WatchSettings.string(c, PREF, null);
-            if (saved == null) return WatchSettings.flag(c, LEGACY_CAP_60, false) ? HZ60 : AUTO;
+        static RefreshMode resolve(String saved, boolean legacyCap60, Device device, boolean external) {
+            if (saved == null) {
+                if (legacyCap60) return HZ60;
+                return device == Device.TV && !external ? HZ60 : AUTO;
+            }
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        static RefreshMode current(Context c) {
+            Device device = Device.current(c);
+            boolean external = device == Device.TV && ExternalDisplay.pickDisplay(c) != null;
+            return current(c, device, external);
+        }
+
+        static RefreshMode current(Context c, Device device, boolean external) {
+            return resolve(WatchSettings.string(c, PREF, null),
+                    WatchSettings.flag(c, LEGACY_CAP_60, false), device, external);
         }
 
         void save(Context c) {
@@ -1121,6 +1135,9 @@ final class Gpu {
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
     }
 
+    private static final int CONVERTER_TIMEOUT_SECONDS = 30;
+    private static final int CONVERTER_REAP_SECONDS = 5;
+
     /** Convert a pristine copy of our Metal client outside the guest's Extensions directory. */
     private static boolean installConvertedBundle(Context c, Device device, File dir, File to)
             throws IOException, InterruptedException {
@@ -1136,8 +1153,10 @@ final class Gpu {
                 .redirectErrorStream(true)
                 .redirectOutput(output)
                 .start();
-        if (BootWait.exited(p, 30) && p.exitValue() == 0) return true;
-        p.destroy();
+        if (BootWait.awaitProcess(p, CONVERTER_TIMEOUT_SECONDS, CONVERTER_REAP_SECONDS,
+                () -> Log.w(TAG, "fwprep Metal bundle converter did not exit after forced termination"))) {
+            return true;
+        }
         Log.w(TAG, "cannot make the " + device.system + " Metal bundle (see " + output + ")");
         return false;
     }
